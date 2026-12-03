@@ -1,110 +1,97 @@
-            Debug(settings, "Commodity BuyNowButton protected; manual confirmation.")
-            return
-        end
-        handlingPopup = true
-        local ok, err = pcall(button.Click, button)
-        handlingPopup = false
-        if ok then
-            Debug(settings, "Commodity BuyNowButton click attempted.")
-        else
-            print(PREFIX .. "Commodity confirmation blocked or failed; check the transaction before retrying.")
-            if type(err) == "string" and not IsSecret(err) then Debug(settings, err) end
-        end
-    end)
+local ADDON_NAME = ...
+local PREFIX = "|cffffff00[Bougie's Auto Accept Popup]|r "
+local COPPER_PER_GOLD = 10000
+local MAX_SAFE_INTEGER = 9007199254740991
+
+-- Only documented purchase dialogs. Selling and other warnings stay manual.
+local AH_POPUPS = {
+    BUYOUT_AUCTION = true,
+    BID_AUCTION = true,
+    CONFIRM_COMMODITY_PURCHASE = true,
+}
+
+local KEY_LABELS = {
+    ALT = "|cff00ccffALT|r",
+    CTRL = "|cff00ccffCTRL|r",
+    SHIFT = "|cff00ccffSHIFT|r",
+    NONE = "|cffff2020NONE (NO SAFETY KEY)|r",
+}
+local initialized = false
+local handlingPopup = false
+local commodityDialog
+local commodityPurchase
+
+local function IsSecret(value)
+    if issecretvalue and issecretvalue(value) then return true end
+    if canaccessvalue and not canaccessvalue(value) then return true end
+    return false
 end
 
-local hookInstalled = false
-local function InstallHook()
-    if not hookInstalled and type(StaticPopup_Show) == "function" and type(hooksecurefunc) == "function" then
-        hooksecurefunc("StaticPopup_Show", OnPopupShown)
-        hookInstalled = true
-    end
+local function IsPositiveInteger(value)
+    return not IsSecret(value) and type(value) == "number" and value > 0
+        and value <= MAX_SAFE_INTEGER and value == math.floor(value)
 end
 
-local eventFrame = CreateFrame("Frame")
-eventFrame:RegisterEvent("ADDON_LOADED")
-eventFrame:RegisterEvent("PLAYER_LOGIN")
-eventFrame:RegisterEvent("AUCTION_HOUSE_SHOW")
-eventFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
-eventFrame:RegisterEvent("COMMODITY_PRICE_UPDATED")
-eventFrame:RegisterEvent("COMMODITY_PRICE_UNAVAILABLE")
-eventFrame:RegisterEvent("COMMODITY_PURCHASE_FAILED")
-eventFrame:RegisterEvent("COMMODITY_PURCHASE_SUCCEEDED")
-eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
-    if event == "ADDON_LOADED" then
-        if arg1 == ADDON_NAME then
-            EnsureDB()
-            initialized = true
-        end
-        InstallHook()
-        if initialized and hookInstalled then self:UnregisterEvent("ADDON_LOADED") end
-    elseif event == "PLAYER_LOGIN" then
-        local db = EnsureDB()
-        initialized = true
-        InstallHook()
-        if hookInstalled then self:UnregisterEvent("ADDON_LOADED") end
-        PrintStatus(db)
-        self:UnregisterEvent("PLAYER_LOGIN")
-    elseif event == "AUCTION_HOUSE_SHOW" then
-        InstallCommodityHook()
-        -- Also cover a frame initialized after this event handler.
-        if C_Timer and type(C_Timer.After) == "function" then
-            C_Timer.After(0, function()
-                if IsAuctionHouseOpen() then InstallCommodityHook() end
-            end)
-        end
-    elseif event == "COMMODITY_PRICE_UPDATED" then
-        OnCommodityQuote(arg1, arg2)
-    elseif event == "AUCTION_HOUSE_CLOSED" or event == "COMMODITY_PRICE_UNAVAILABLE"
-        or event == "COMMODITY_PURCHASE_FAILED" or event == "COMMODITY_PURCHASE_SUCCEEDED" then
-        commodityPurchase = nil
+local function EnsureDB()
+    if type(BougiesAutoAcceptPopupDB) ~= "table" then
+        BougiesAutoAcceptPopupDB = {}
     end
-end)
-InstallHook()
+    local db = BougiesAutoAcceptPopupDB
+    if type(db.isEnabled) ~= "boolean" then db.isEnabled = false end
+    -- Persist every supported safety-key choice, including NONE.
+    if db.safetyKey ~= "ALT" and db.safetyKey ~= "CTRL"
+        and db.safetyKey ~= "SHIFT" and db.safetyKey ~= "NONE" then
+        db.safetyKey = "ALT"
+    end
+    if db.maxPriceCopper ~= false and not IsPositiveInteger(db.maxPriceCopper) then
+        db.maxPriceCopper = false
+    end
+    if type(db.debug) ~= "boolean" then db.debug = false end
+    return db
+end
 
-SLASH_BOUGIESAUTOACCEPTPOPUP1 = "/baap"
-SlashCmdList["BOUGIESAUTOACCEPTPOPUP"] = function(message)
-    local db = EnsureDB()
-    local input = (message or ""):match("^%s*(.-)%s*$"):lower()
-    local cmd, arg = input:match("^(%S+)%s*(.-)$")
-    cmd, arg = cmd or "", arg or ""
+local function GetSafetyKey(db)
+    return db.safetyKey
+end
 
-    if cmd == "on" and arg == "" then
-        db.isEnabled = true
-        PrintStatus(db)
-    elseif cmd == "off" and arg == "" then
-        db.isEnabled = false
-        commodityPurchase = nil
-        PrintStatus(db)
-    elseif (cmd == "alt" or cmd == "ctrl" or cmd == "shift" or cmd == "maj") and arg == "" then
-        db.safetyKey = cmd == "maj" and "SHIFT" or cmd:upper()
-        PrintStatus(db)
-    elseif cmd == "none" and arg == "" then
-        db.safetyKey = "NONE"
-        print(PREFIX .. "|cffff2020WARNING: eligible purchase dialogs can be accepted without a key. This setting is saved between sessions.|r")
-        PrintStatus(db)
-    elseif cmd == "limit" then
-        if arg == "off" then
-            db.maxPriceCopper = false
-            print(PREFIX .. "|cffff2020WARNING: no transaction price limit.|r")
-        elseif arg:match("^%d+$") then
-            local gold = tonumber(arg)
-            if not IsPositiveInteger(gold) or gold > math.floor(MAX_SAFE_INTEGER / COPPER_PER_GOLD) then
-                print(PREFIX .. "Invalid limit. Enter a positive whole number of gold.")
-                return
-            end
-            db.maxPriceCopper = gold * COPPER_PER_GOLD
-        else
-            print(PREFIX .. "Usage: /baap limit <whole gold> | off")
-            return
-        end
-        PrintStatus(db)
-    elseif cmd == "debug" and (arg == "on" or arg == "off") then
-        db.debug = arg == "on"
-        PrintStatus(db)
-    else
-        PrintStatus(db)
-        print("Commands: /baap on | off | alt | ctrl | shift | maj | none")
-        print("/baap limit <whole gold> | off ; /baap debug on | off")
+local function IsSafetyKeyHeld(key)
+    if key == "NONE" then return true end
+    local check = ({ ALT = IsAltKeyDown, CTRL = IsControlKeyDown, SHIFT = IsShiftKeyDown })[key]
+    if type(check) ~= "function" then return false end
+    local held = check()
+    return not IsSecret(held) and (held == true or held == 1)
+end
+
+local function Debug(db, message)
+    if db.debug then print(PREFIX .. message) end
+end
+
+local function PrintStatus(db)
+    local status = db.isEnabled and "|cff00ff00ENABLED|r" or "|cffff0000DISABLED|r"
+    local limit = db.maxPriceCopper and (tostring(db.maxPriceCopper / COPPER_PER_GOLD) .. " gold") or "OFF"
+    print(PREFIX .. "Status: " .. status .. " | Key: " .. KEY_LABELS[GetSafetyKey(db)]
+        .. " | Limit: " .. limit .. " | Debug: " .. (db.debug and "ON" or "OFF"))
+end
+
+local function IsForbidden(frame)
+    return not frame or (frame.IsForbidden and frame:IsForbidden())
+end
+
+local function IsVisible(frame)
+    if IsForbidden(frame) then return false end
+    local check = frame.IsVisible or frame.IsShown
+    if type(check) ~= "function" then return false end
+    local visible = check(frame)
+    return not IsSecret(visible) and (visible == true or visible == 1)
+end
+
+local function IsAuctionHouseOpen()
+    return IsVisible(AuctionHouseFrame) or IsVisible(AuctionFrame)
+end
+
+-- Check both the identifier and the data passed to StaticPopup_Show.
+local function MatchesPopup(dialog, which, data)
+    if not IsVisible(dialog) or IsSecret(dialog.which) or dialog.which ~= which then
+        return false
     end
 end
